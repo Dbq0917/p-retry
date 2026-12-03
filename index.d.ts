@@ -21,7 +21,7 @@ export type RetryContext = {
 	/**
 	The delay in milliseconds before the next retry attempt.
 
-	This is calculated based on `minTimeout`, `factor`, `maxTimeout`, and `randomize` options.
+	When the thrown error carries a parseable `Retry-After` hint — as `error.retryAfter`, `error.headers`, or `error.response.headers` (a `Headers` instance or a plain object) — that hint is used instead of the exponential backoff. Seconds counts, absolute `Date` values, and HTTP-date/ISO date strings are all converted to milliseconds and clipped by `maxTimeout`. A hint that cannot be parsed falls back to the `minTimeout`/`factor` curve.
 
 	Note: The actual delay may be shorter if it would exceed `maxRetryTime`.
 	This is `0` when no retry will occur based on the checks completed before the current callback runs. `shouldConsumeRetry` is the exception: it is shown the delay that would be used, since deciding whether to consume the retry is what it is being asked.

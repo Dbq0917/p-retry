@@ -90,7 +90,7 @@ The `context` object contains:
 - `attemptNumber` - The attempt number (starts at 1)
 - `retriesLeft` - Number of retries remaining
 - `retriesConsumed` - Number of retries consumed so far
-- `retryDelay` - The delay in milliseconds before the next retry (based on `minTimeout`, `factor`, `maxTimeout`, and `randomize`). The actual delay may be shorter if it would exceed `maxRetryTime`. This is `0` when no retry will occur based on the checks completed before the current callback runs. `shouldConsumeRetry` is the exception: it is shown the delay that would be used, since deciding whether to consume the retry is what it is being asked.
+- `retryDelay` - The delay in milliseconds before the next retry. A parseable `Retry-After` hint on the error takes precedence; otherwise it is based on `minTimeout`, `factor`, `maxTimeout`, and `randomize`. The actual delay may be shorter if it would exceed `maxRetryTime`. This is `0` when no retry will occur based on the checks completed before the current callback runs. `shouldConsumeRetry` is the exception: it is shown the delay that would be used, since deciding whether to consume the retry is what it is being asked.
 
 The `onFailedAttempt` function can return a promise. For example, to add a [delay](https://github.com/sindresorhus/delay):
 
@@ -262,6 +262,41 @@ Default: `false`
 Prevents retry timeouts from keeping the process alive.
 
 Only affects platforms with a `.unref()` method on timeouts, such as Node.js.
+
+### Retry-After
+
+When a failed attempt carries a `Retry-After` hint, p-retry waits for the server's requested time instead of following the exponential backoff curve. This is what keeps a `429` (or a `503` with `Retry-After`) from being retried before the rate-limit window reopens.
+
+p-retry does not perform the request itself, so the hint has to travel on the error the operation throws. It is read from the first usable carrier among these:
+
+- `error.retryAfter` — a seconds count, a `Date`, or a date string
+- `error.headers` — a [`Headers`](https://developer.mozilla.org/en-US/docs/Web/API/Headers) instance or a plain header object
+- `error.response.headers` — for fetch-style errors that keep the `Response`
+
+The value is converted to milliseconds and then clipped by `maxTimeout` and the largest delay `setTimeout` can hold; `maxRetryTime` can shorten it further. The accepted forms are delta-seconds (`120` or `"120"`), an absolute `Date` instant, and a standard date string (an HTTP-date such as `Wed, 21 Oct 2015 07:28:00 GMT`, or an ISO 8601 string). A value that cannot be parsed leaves the original `minTimeout`/`factor` curve in charge. The wait is a timer scheduled between attempts, so the failed request's connection is not held while the retry is sleeping, and the next attempt starts when the timer fires.
+
+```js
+import pRetry from 'p-retry';
+
+const run = async () => {
+	const response = await fetch('https://api.example.com/things');
+
+	if (response.status === 429) {
+		await response.text().catch(() => {}); // Drain the body so the connection is released.
+		const error = new Error('Too Many Requests');
+		error.response = response; // `response.headers.get('retry-after')` is picked up automatically.
+		throw error;
+	}
+
+	if (!response.ok) {
+		throw new Error(`${response.status} ${response.statusText}`);
+	}
+
+	return response.json();
+};
+
+await pRetry(run, {retries: 5, maxTimeout: 60_000});
+```
 
 ### makeRetriable(function, options?)
 

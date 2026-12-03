@@ -101,6 +101,128 @@ function calculateDelay(retriesConsumed, options) {
 	return Math.min(timeout, Math.ceil(options.maxTimeout), maximumDelay);
 }
 
+// Reads one header field from a `Headers` instance or a plain header object. Header names are matched case-insensitively, because Node lowercases incoming names while other runtimes and hand-built objects keep the wire casing.
+function readHeaderField(headers, name) {
+	if (headers === null || (typeof headers !== 'object' && typeof headers !== 'function')) {
+		return undefined;
+	}
+
+	// `Headers` and fetch-style header bags expose a case-insensitive `get`.
+	if (typeof headers.get === 'function') {
+		const value = headers.get(name);
+		if (value !== null && value !== '') {
+			return value;
+		}
+	}
+
+	if (typeof headers === 'object') {
+		const wantedName = name.toLowerCase();
+		for (const [key, value] of Object.entries(headers)) {
+			if ([null, undefined, ''].includes(value) || key.toLowerCase() !== wantedName) {
+				continue;
+			}
+
+			// A header value is normally a string; an array only shows up on raw server header bags, where the first entry is the field that matters.
+			return Array.isArray(value) ? value[0] : value;
+		}
+	}
+
+	return undefined;
+}
+
+// This package never performs the request itself, so the `Retry-After` hint has to travel on the error the operation throws. Callers using fetch wrappers typically attach the response headers as `error.headers` or `error.response.headers`; some carry the parsed value directly as `error.retryAfter`. Check every carrier the scheduling chain can meet, and take the first usable hint.
+function readRetryAfterHint(error) {
+	if (error === null || typeof error !== 'object') {
+		return undefined;
+	}
+
+	const directValue = error['retry-after'] ?? error['Retry-After'] ?? error.retryAfter ?? error.retry_after;
+	if (directValue !== undefined && directValue !== null && directValue !== '') {
+		return directValue;
+	}
+
+	const cause = error.cause && typeof error.cause === 'object' ? error.cause : undefined;
+	const carriers = [
+		error.headers,
+		error.response?.headers,
+		cause?.headers,
+		error.response,
+		cause,
+	];
+
+	for (const carrier of carriers) {
+		const value = readHeaderField(carrier, 'retry-after');
+		if (value !== undefined) {
+			return value;
+		}
+	}
+
+	return undefined;
+}
+
+// A bare number or numeric string is a delta in seconds under the `Retry-After` grammar (RFC 9110), including a fractional one. Convert to whole milliseconds; an invalid or negative count is not a hint.
+function secondsToMilliseconds(seconds) {
+	return Number.isFinite(seconds) && seconds >= 0 ? Math.round(seconds * 1000) : undefined;
+}
+
+// An absolute instant (`Date` or a parsed HTTP-date) becomes a relative wait against the wall clock. A date already in the past means the window is open, so the wait is zero rather than a negative timer.
+function absoluteTimeToMilliseconds(absoluteTime, now) {
+	return Number.isFinite(absoluteTime) ? Math.max(0, Math.ceil(absoluteTime - now)) : undefined;
+}
+
+// `Date.parse` is deliberately lenient and accepts junk like `"-1"` as a legacy date, so date strings are only accepted when they match one of the two standard shapes a `Retry-After` header carries: an HTTP-date (RFC 9110 IMF-fixdate) or an ISO 8601 instant.
+const httpDatePattern = /^(?:mon|tue|wed|thu|fri|sat|sun),\s+\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+(?:gmt|utc|(?:\+|-)\d{2}:?\d{2})$/iv;
+const isoDatePattern = /^\d{4}-\d{2}-\d{2}(?:[ t]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:z|(?:\+|-)\d{2}:?\d{2})?)?$/iv;
+
+function isStandardDateString(value) {
+	return httpDatePattern.test(value) || isoDatePattern.test(value);
+}
+
+// Converts a `Retry-After` value into the milliseconds the next attempt should wait. The three shapes the header can arrive in are unified here: a seconds count, an absolute instant (`Date`), and a standard date string (HTTP-date or ISO 8601). Returns `undefined` when nothing usable can be parsed, which is the signal to use the exponential curve instead.
+function parseRetryAfterDelay(value, now = Date.now()) {
+	if ([undefined, null, ''].includes(value)) {
+		return undefined;
+	}
+
+	if (value instanceof Date) {
+		return absoluteTimeToMilliseconds(value.getTime(), now);
+	}
+
+	if (typeof value === 'number') {
+		return secondsToMilliseconds(value);
+	}
+
+	if (typeof value === 'string') {
+		const headerValue = value.trim();
+		if (headerValue === '') {
+			return undefined;
+		}
+
+		// Match the whole string so something like `"30 seconds"` falls through to date parsing instead of being read as 30.
+		if (/^\d+(?:\.\d+)?$/v.test(headerValue)) {
+			return secondsToMilliseconds(Number(headerValue));
+		}
+
+		if (isStandardDateString(headerValue)) {
+			const absoluteTime = Date.parse(headerValue);
+			if (!Number.isNaN(absoluteTime)) {
+				return absoluteTimeToMilliseconds(absoluteTime, now);
+			}
+		}
+	}
+
+	return undefined;
+}
+
+// The scheduling entry for one failed attempt. A parsed server hint decides the wait first; it is converted to milliseconds and then clipped by the local `maxTimeout` cap and the timer ceiling, so a server asking for an absurd wait can never produce a timer the platform collapses. When no hint parses, the original multiplier-and-initial-interval curve is used unchanged.
+function calculateDelayForFailure(error, retriesConsumed, options) {
+	const hintedDelay = parseRetryAfterDelay(readRetryAfterHint(error));
+
+	return hintedDelay === undefined
+		? calculateDelay(retriesConsumed, options)
+		: Math.min(hintedDelay, Math.ceil(options.maxTimeout), maximumDelay);
+}
+
 function calculateRemainingTime(start, max) {
 	return Number.isFinite(max) ? max - (performance.now() - start) : max;
 }
@@ -180,7 +302,7 @@ async function onAttemptFailure({error, attemptNumber, retriesConsumed, startTim
 
 	// Out of time already, out of retries, or a failure that is never retried, so the delay is 0 and the callbacks are told that no retry follows. Only computed when a retry can still follow, so a randomized delay does not draw from `Math.random` for a wait that is never taken.
 	const timeLeft = calculateRemainingTime(startTime, options.maxRetryTime);
-	const delayTime = isRetriableError && timeLeft > 0 && retriesLeft > 0 ? calculateDelay(retriesConsumed, options) : 0;
+	const delayTime = isRetriableError && timeLeft > 0 && retriesLeft > 0 ? calculateDelayForFailure(normalizedError, retriesConsumed, options) : 0;
 
 	const consumeRetryContext = Object.freeze({
 		error: normalizedError,

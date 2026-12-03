@@ -164,6 +164,146 @@ test('maxTimeout caps retry delays', async t => {
 	assert.deepEqual(delays, [100, 150, 150]);
 });
 
+test('a Retry-After hint sets the scheduling delay, and maxTimeout truncates it', async t => {
+	// One patched timer for both phases. Installing `collapseDelays` twice in one test would wrap
+	// the first patch and restore the wrong global from `t.after`, leaking the mock into later tests.
+	const delays = collapseDelays(t);
+	const retryDelays = [];
+	let readFrom = 0;
+
+	// Phase 1 — the hint is effective. The header asks for two seconds, while the curve's first
+	// delay with `minTimeout: 1000` is only one second, so the scheduled delay must come from the header.
+	{
+		let attempts = 0;
+		const rateLimitError = new Error('429 Too Many Requests');
+		rateLimitError.headers = {'retry-after': '2'};
+
+		await assert.rejects(pRetry(async () => {
+			attempts++;
+			throw rateLimitError;
+		}, {
+			retries: 1,
+			minTimeout: 1000,
+			factor: 2,
+			randomize: false,
+			onFailedAttempt({retryDelay}) {
+				retryDelays.push(retryDelay);
+			},
+		}), {message: '429 Too Many Requests'});
+
+		assert.equal(attempts, 2);
+		assert.deepEqual(delays.slice(readFrom), [2000]);
+		// The callback is shown the hint-derived delay for the first failure and 0 for the last one, which has no retry left.
+		assert.deepEqual(retryDelays, [2000, 0]);
+		readFrom = delays.length;
+		retryDelays.length = 0;
+	}
+
+	// Phase 2 — the same two-second hint is clipped by the local `maxTimeout` cap. The hint rides
+	// on `error.response.headers` with the wire casing, which the parser matches case-insensitively.
+	{
+		let attempts = 0;
+		const rateLimitError = new Error('429 Too Many Requests');
+		rateLimitError.response = {headers: {'Retry-After': '2'}};
+
+		await assert.rejects(pRetry(async () => {
+			attempts++;
+			throw rateLimitError;
+		}, {
+			retries: 1,
+			minTimeout: 1000,
+			factor: 2,
+			maxTimeout: 500,
+			randomize: false,
+			onFailedAttempt({retryDelay}) {
+				retryDelays.push(retryDelay);
+			},
+		}), {message: '429 Too Many Requests'});
+
+		assert.equal(attempts, 2);
+		assert.deepEqual(delays.slice(readFrom), [500]);
+		assert.deepEqual(retryDelays, [500, 0]);
+	}
+});
+
+test('Retry-After converts seconds, absolute instants, and date strings to milliseconds and falls back to backoff', async t => {
+	const delays = collapseDelays(t);
+	const originalDateNow = Date.now;
+	const fixedNow = 1_700_000_000_000; // 2023-11-14T22:13:20.000Z, exactly on a second boundary.
+	Date.now = () => fixedNow;
+
+	t.after(() => {
+		Date.now = originalDateNow;
+	});
+
+	const futureDateString = new Date(fixedNow + 4000).toUTCString();
+	const errorWith = hint => {
+		const error = new Error('rate limited');
+		if (Object.hasOwn(hint, 'headers')) {
+			error.headers = hint.headers;
+		} else {
+			error.retryAfter = hint.retryAfter;
+		}
+
+		return error;
+	};
+
+	// `retries: 1` gives one wait per run: the first failure schedules the delay below, the last failure has nothing left to wait for.
+	const table = [
+		['delta seconds as a string', errorWith({headers: {'retry-after': '3'}}), 3000],
+		['delta seconds as a number', errorWith({retryAfter: 4}), 4000],
+		['an HTTP-date string', errorWith({headers: {'retry-after': futureDateString}}), 4000],
+		['an absolute Date', errorWith({retryAfter: new Date(fixedNow + 2500)}), 2500],
+		['an unparseable value falls back to the curve', errorWith({headers: {'retry-after': 'not-a-date'}}), 100],
+		['a malformed negative count falls back to the curve', errorWith({headers: {'retry-after': '-1'}}), 100],
+		['an oversized hint is clamped to the timer maximum', errorWith({headers: {'retry-after': '999999999'}}), (2 ** 31) - 1],
+		['no hint at all uses the curve', new Error('plain'), 100],
+	];
+
+	for (const [label, error, expectedDelay] of table) {
+		const readFrom = delays.length;
+
+		await assert.rejects(pRetry(async () => {
+			throw error;
+		}, {
+			retries: 1,
+			minTimeout: 100,
+			factor: 2,
+			randomize: false,
+		}), {message: error.message});
+
+		assert.deepEqual(delays.slice(readFrom), [expectedDelay], label);
+	}
+});
+
+test('a Retry-After hint is truncated by maxRetryTime but stays positive while budget remains', async t => {
+	const delays = collapseDelays(t);
+	const originalPerformanceNow = performance.now;
+	let now = 0;
+
+	performance.now = () => now;
+
+	t.after(() => {
+		performance.now = originalPerformanceNow;
+	});
+
+	// The hint asks for ten seconds, far beyond the 100ms budget. Each attempt spends 10ms of the
+	// monotonic clock, so every scheduled wait is trimmed to the time left: 90, 80, then 70ms.
+	// The trim is a clip to the deadline, never a turn into zero while the budget is positive.
+	await assert.rejects(pRetry(async () => {
+		now += 10;
+		const rateLimitError = new Error('rate limited');
+		rateLimitError.headers = {'retry-after': '10'};
+		throw rateLimitError;
+	}, {
+		retries: 3,
+		maxRetryTime: 100,
+		minTimeout: 1000,
+	}), {message: 'rate limited'});
+
+	assert.deepEqual(delays, [90, 80, 70]);
+});
+
 test('shouldConsumeRetry time counts toward maxRetryTime', {timeout: 30_000}, async t => {
 	let attempts = 0;
 	const {delays} = await withFakeTime(t);
